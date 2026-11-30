@@ -1,4 +1,5 @@
 import logging
+import os
 from pathlib import Path
 
 from src.resume_parser.extraction_engine import ResumeExtractionEngine
@@ -10,20 +11,26 @@ OUTPUT_FOLDER = BASE_DIR / "output"
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    print("\n====================================")
-    print("       RESUME PARSER V3")
-    print("====================================")
+    logging.basicConfig(
+        level=os.getenv("RESUME_PARSER_LOG_LEVEL", "INFO").upper(),
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+    LOGGER = logging.getLogger(__name__)
+    LOGGER.info("Resume parser started")
     if not RESUME_FOLDER.exists():
-        print(f"Resume folder not found: {RESUME_FOLDER}")
+        LOGGER.error("Resume folder not found: %s", RESUME_FOLDER)
         return
 
-    engine = ResumeExtractionEngine(RESUME_FOLDER, OUTPUT_FOLDER)
+    engine = ResumeExtractionEngine(
+        RESUME_FOLDER,
+        OUTPUT_FOLDER,
+        max_workers=int(os.getenv("RESUME_PARSER_MAX_WORKERS", "0") or "0") or None,
+    )
     engine.process_all()
-    print("\nResume processing completed!")
-    print(f"JSON output: {OUTPUT_FOLDER / 'json'}")
-    print(f"Raw text: {OUTPUT_FOLDER / 'raw'}")
-    print(f"Cleaned text: {OUTPUT_FOLDER / 'cleaned'}")
+    LOGGER.info("Resume processing completed")
+    LOGGER.info("JSON output: %s", OUTPUT_FOLDER / "json")
+    LOGGER.info("Raw text: %s", OUTPUT_FOLDER / "raw")
+    LOGGER.info("Cleaned text: %s", OUTPUT_FOLDER / "cleaned")
 
 
 if __name__ == "__main__":

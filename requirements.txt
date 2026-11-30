@@ -9,3 +9,6 @@ Pydantic>=2.10
 pytesseract>=0.3.13
 Pillow>=12
 pytest>=8
+
+# Optional runtime binary: install Tesseract OCR and add it to PATH.
+# pytesseract and Pillow above provide the Python OCR integration.

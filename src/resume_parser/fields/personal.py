@@ -1,4 +1,5 @@
 import re
+import os
 
 import phonenumbers
 
@@ -122,7 +123,8 @@ class PersonalExtractor:
 
     def _extract_phones(self, text: str) -> list[str]:
         results = []
-        for match in phonenumbers.PhoneNumberMatcher(text, "IN"):
-            if phonenumbers.is_valid_number(match.number):
+        region = os.getenv("RESUME_PARSER_PHONE_REGION", "IN")
+        for match in phonenumbers.PhoneNumberMatcher(text, region):
+            if phonenumbers.is_possible_number(match.number):
                 results.append(phonenumbers.format_number(match.number, phonenumbers.PhoneNumberFormat.INTERNATIONAL))
         return list(dict.fromkeys(results))

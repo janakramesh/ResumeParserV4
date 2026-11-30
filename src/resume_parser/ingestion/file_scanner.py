@@ -1,6 +1,6 @@
 from pathlib import Path
 
-SUPPORTED_EXTENSIONS = {".pdf", ".docx"}
+SUPPORTED_EXTENSIONS = frozenset({".pdf", ".docx", ".txt"})
 
 
 def scan_supported_files(folder: Path) -> list[Path]:

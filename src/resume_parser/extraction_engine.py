@@ -1,11 +1,15 @@
 import json
 import logging
+import os
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from collections.abc import Iterator
 
 from src.resume_parser.extractors.docx_extractor import DocxExtractor
 from src.resume_parser.extractors.ocr_extractor import OcrExtractor
 from src.resume_parser.extractors.pdf_extractor import PdfExtractor
+from src.resume_parser.extractors.text_extractor import TextExtractor
 from src.resume_parser.fields.education import EducationExtractor
 from src.resume_parser.fields.experience import ExperienceExtractor
 from src.resume_parser.fields.personal import PersonalExtractor
@@ -22,7 +26,16 @@ LOGGER = logging.getLogger(__name__)
 
 
 class ResumeExtractionEngine:
-    def __init__(self, resume_folder: Path, output_folder: Path) -> None:
+    def __init__(
+        self,
+        resume_folder: Path,
+        output_folder: Path,
+        *,
+        max_workers: int | None = None,
+        ocr_min_text_chars: int = 100,
+        ocr_dpi_scale: float = 2.0,
+        ocr_max_pages: int = 20,
+    ) -> None:
         self.resume_folder = Path(resume_folder)
         self.output_folder = Path(output_folder)
         self.raw_folder = self.output_folder / "raw"
@@ -33,23 +46,94 @@ class ResumeExtractionEngine:
         self.pdf_extractor = PdfExtractor()
         self.docx_extractor = DocxExtractor()
         self.ocr_extractor = OcrExtractor()
+        self.text_extractor = TextExtractor()
         self.nlp = ResumeNlpPipeline()
         self.sections = SectionDetector()
+        configured_workers = os.getenv("RESUME_PARSER_MAX_WORKERS")
+        worker_count = max_workers or (
+            int(configured_workers) if configured_workers else min(32, (os.cpu_count() or 1) + 4)
+        )
+        if worker_count < 1:
+            raise ValueError("max_workers must be at least 1")
+        self.max_workers = worker_count
+        self.ocr_min_text_chars = max(0, ocr_min_text_chars)
+        self.ocr_dpi_scale = ocr_dpi_scale
+        self.ocr_max_pages = ocr_max_pages
 
     def process_all(self) -> list[dict]:
-        results = []
-        for document in scan_supported_files(self.resume_folder):
-            result = self.process_document(document)
-            results.append(
-                result.model_dump()
-                if result
-                else {
-                    "source_file": document.name,
-                    "personal_information": {"address": None},
-                    "error": "processing failed",
-                }
-            )
-        return results
+        documents = scan_supported_files(self.resume_folder)
+        if not documents:
+            LOGGER.info("No supported resumes found in %s", self.resume_folder)
+            return []
+        if len(documents) == 1 or self.max_workers == 1:
+            return [self._document_payload(document) for document in documents]
+
+        payloads: dict[int, dict] = {}
+        with ThreadPoolExecutor(
+            max_workers=min(self.max_workers, len(documents)),
+            thread_name_prefix="resume",
+        ) as executor:
+            futures = {
+                executor.submit(self._document_payload, document): index
+                for index, document in enumerate(documents)
+            }
+            for future in as_completed(futures):
+                index = futures[future]
+                document = documents[index]
+                try:
+                    payloads[index] = future.result()
+                except Exception as exc:
+                    LOGGER.exception("Unexpected batch failure for %s", document)
+                    payloads[index] = self._error_payload(document, exc)
+        return [payloads[index] for index in range(len(documents))]
+
+    def process_all_stream(self) -> Iterator[dict]:
+        documents = scan_supported_files(self.resume_folder)
+        if not documents:
+            LOGGER.info("No supported resumes found in %s", self.resume_folder)
+            return
+        if len(documents) == 1 or self.max_workers == 1:
+            for document in documents:
+                yield self._document_payload(document)
+            return
+
+        with ThreadPoolExecutor(
+            max_workers=min(self.max_workers, len(documents)),
+            thread_name_prefix="resume",
+        ) as executor:
+            futures = {
+                executor.submit(self._document_payload, document): index
+                for index, document in enumerate(documents)
+            }
+            for future in as_completed(futures):
+                index = futures[future]
+                document = documents[index]
+                try:
+                    yield future.result()
+                except Exception as exc:
+                    LOGGER.exception("Unexpected batch failure for %s", document)
+                    yield self._error_payload(document, exc)
+
+    def _document_payload(self, document: Path) -> dict:
+        result = self.process_document(document)
+        if result:
+            return result.model_dump()
+        error_file = self.json_folder / f"{document.stem}.json"
+        if error_file.exists():
+            try:
+                return json.loads(error_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                LOGGER.exception("Could not read structured error output for %s", document)
+        return self._error_payload(document, RuntimeError("processing failed"))
+
+    @staticmethod
+    def _error_payload(document: Path, exc: Exception) -> dict:
+        return {
+            "source_file": document.name,
+            "personal_information": {"address": None},
+            "error_type": exc.__class__.__name__,
+            "error": str(exc),
+        }
 
     def process_document(self, path: Path) -> ResumeResult | None:
         started = time.perf_counter()
@@ -82,10 +166,17 @@ class ResumeExtractionEngine:
 
     def _extract_text(self, path: Path):
         suffix = path.suffix.lower()
+        if suffix == ".txt":
+            return self.text_extractor.extract(path)
         if suffix == ".pdf":
             result = self.pdf_extractor.extract(path)
-            if len(result.text.strip()) < 100:
-                ocr_text = self.ocr_extractor.extract(path).text
+            if len(result.text.strip()) < self.ocr_min_text_chars:
+                ocr_result = self.ocr_extractor.extract(
+                    path,
+                    dpi_scale=self.ocr_dpi_scale,
+                    max_pages=self.ocr_max_pages,
+                )
+                ocr_text = ocr_result.text
                 if len(ocr_text.strip()) > len(result.text.strip()):
                     result.text = ocr_text
                     result.metadata["ocr_fallback"] = True
@@ -107,6 +198,7 @@ class ResumeExtractionEngine:
         payload = {
             "source_file": path.name,
             "personal_information": {"address": None},
+            "error_type": exc.__class__.__name__,
             "error": str(exc),
         }
         (self.json_folder / f"{path.stem}.json").write_text(
